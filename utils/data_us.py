@@ -53,7 +53,8 @@ def random_click(mask, class_id=1):
     pt = indices[np.random.randint(len(indices))]
     return pt[np.newaxis, :], [point_label]
 
-def fixed_click(mask, class_id=1):
+def fixed_click_official(mask, class_id=1):
+    """官方实现：取前景像素列表的中位索引，保证提示点落在目标像素上。"""
     indices = np.argwhere(mask == class_id)
     indices[:, [0,1]] = indices[:, [1,0]]
     point_label = 1
@@ -61,7 +62,27 @@ def fixed_click(mask, class_id=1):
         point_label = 0
         indices = np.argwhere(mask != class_id)
         indices[:, [0,1]] = indices[:, [1,0]]
-    pt = indices[len(indices)//2] 
+    pt = indices[len(indices)//2]
+    return pt[np.newaxis, :], [point_label]
+
+
+def fixed_click(mask, class_id=1):
+    #取质心
+    indices = np.argwhere(mask == class_id)      # (N,2)  [y, x]
+    point_label = 1
+    if len(indices) == 0:
+        point_label = 0
+        indices = np.argwhere(mask != class_id)  # 背景
+        if len(indices) == 0:
+            return np.array([[0, 0]]), [point_label]
+    center = indices.mean(axis=0)                # float [y, x]
+    cy, cx = np.round(center).astype(int)        # 取整
+    # 环状目标（如心肌）的质心落在被包裹的空腔里，不是前景像素，
+    # 此时改为取目标内部离边界最远的点，保证提示点落在目标上
+    if point_label == 1 and mask[cy, cx] != class_id:
+        dist = cv2.distanceTransform((mask == class_id).astype(np.uint8), cv2.DIST_L2, 5)
+        cy, cx = np.unravel_index(np.argmax(dist), dist.shape)
+    pt = np.array([cx, cy])                      # 转成 [x, y]
     return pt[np.newaxis, :], [point_label]
 
 
@@ -281,10 +302,11 @@ class ImageToImage2D(Dataset):
     """
 
     def __init__(self, dataset_path: str, split='train', joint_transform: Callable = None, img_size=256, prompt = "click", class_id=1,
-                 one_hot_mask: int = False) -> None:
+                 one_hot_mask: int = False, prompt_mode: str = "centroid") -> None:
         self.dataset_path = dataset_path
         self.one_hot_mask = one_hot_mask
         self.split = split
+        self.prompt_mode = prompt_mode
         id_list_file = os.path.join(dataset_path, 'MainPatient/{0}.txt'.format(split))
         self.ids = [id_.strip() for id_ in open(id_list_file)]
         self.prompt = prompt
@@ -305,9 +327,14 @@ class ImageToImage2D(Dataset):
     def __getitem__(self, i):
         id_ = self.ids[i]
         if "test" in self.split:
-            sub_path, filename = id_.split('/')[0], id_.split('/')[1]
-            # class_id0, sub_path, filename = id_.split('/')[0], id_.split('/')[1], id_.split('/')[2]
-            # self.class_id = int(class_id0)
+            parts = id_.split('/')
+            if len(parts) == 3:
+                # e.g. "1/Echocardiography-CAMUS/0027_2CH_000" (class_id/sub_path/filename)
+                class_id0, sub_path, filename = parts
+                self.class_id = int(class_id0)
+            else:
+                # e.g. "Breast-BUSI/benign0031" (sub_path/filename)
+                sub_path, filename = parts[0], parts[1]
         else:
             class_id0, sub_path, filename = id_.split('/')[0], id_.split('/')[1], id_.split('/')[2]
         img_path = os.path.join(os.path.join(self.dataset_path, sub_path), 'img')
@@ -340,7 +367,8 @@ class ImageToImage2D(Dataset):
                 pt, point_label = random_click(np.array(mask), class_id)
                 bbox = random_bbox(np.array(mask), class_id, self.img_size)
             else:
-                pt, point_label = fixed_click(np.array(mask), class_id)
+                fixed_fn = fixed_click_official if self.prompt_mode == "official" else fixed_click
+                pt, point_label = fixed_fn(np.array(mask), class_id)
                 bbox = fixed_bbox(np.array(mask), class_id, self.img_size)
             mask[mask!=class_id] = 0
             mask[mask==class_id] = 1

@@ -1,0 +1,19 @@
+# 模型权重与训练产物（大文件，不上传）
+checkpoints/
+result/
+tensorboard/
+*.pth
+*.pt
+
+# 数据集
+dataset/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 编辑器 / 系统文件
+.vscode/
+.idea/
+.DS_Store

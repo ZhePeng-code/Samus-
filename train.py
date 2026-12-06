@@ -27,7 +27,7 @@ from models.model_dict import get_model
 from utils.data_us import JointTransform2D, ImageToImage2D
 from utils.loss_functions.sam_loss import get_criterion
 from utils.generate_prompts import get_click_prompt
-
+#torch.backends.cudnn.benchmark = True
 
 def main():
 
@@ -40,12 +40,12 @@ def main():
     parser.add_argument('--task', default='US30K', help='task or dataset name')
     parser.add_argument('--vit_name', type=str, default='vit_b', help='select the vit model for the image encoder of sam')
     parser.add_argument('--sam_ckpt', type=str, default='checkpoints/sam_vit_b_01ec64.pth', help='Pretrained checkpoint of SAM')
-    parser.add_argument('--batch_size', type=int, default=8, help='batch_size per gpu') # SAMed is 12 bs with 2n_gpu and lr is 0.005
+    parser.add_argument('--batch_size', type=int, default=24, help='batch_size per gpu') # SAMed is 12 bs with 2n_gpu and lr is 0.005
     parser.add_argument('--n_gpu', type=int, default=1, help='total gpu')
-    parser.add_argument('--base_lr', type=float, default=0.0005, help='segmentation network learning rate, 0.005 for SAMed, 0.0001 for MSA') #0.0006
+    parser.add_argument('--base_lr', type=float, default=0.0001, help='segmentation network learning rate, 0.005 for SAMed, 0.0001 for MSA') #0.0006
     parser.add_argument('--warmup', type=bool, default=False, help='If activated, warp up the learning from a lower lr to the base_lr') 
     parser.add_argument('--warmup_period', type=int, default=250, help='Warp up iterations, only valid whrn warmup is activated')
-    parser.add_argument('-keep_log', type=bool, default=False, help='keep the loss&lr&dice during training or not')
+    parser.add_argument('-keep_log', type=bool, default=True, help='keep the loss&lr&dice during training or not')
 
     args = parser.parse_args()
     opt = get_config(args.task) 
@@ -130,7 +130,8 @@ def main():
             train_loss.backward()
             optimizer.step()
             train_losses += train_loss.item()
-            print(train_loss)
+            if batch_idx % 50 == 0:
+                print(f'epoch {epoch} iter {batch_idx} loss {train_loss.item():.4f}')
             # ------------------------------------------- adjust the learning rate when needed-----------------------------------------
             if args.warmup and iter_num < args.warmup_period:
                 lr_ = args.base_lr * ((iter_num + 1) / args.warmup_period)

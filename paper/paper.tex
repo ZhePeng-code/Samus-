@@ -1,0 +1,255 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setmainfont{TeX Gyre Termes}
+\setCJKmainfont{Noto Serif CJK SC}
+\setCJKsansfont{Noto Sans CJK SC}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{cite}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+
+\title{基于 SAMUS 的医学超声图像分割方法复现与实验研究}
+
+\author{
+\IEEEauthorblockN{作者姓名（待补充）}
+\IEEEauthorblockA{《计算智能》课程\\2026 年秋季学期}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+超声图像中的散斑、弱边界和形态变化使组织结构分割具有挑战性。本文基于项目现有实现复现 SAMUS，并核验训练、验证和测试产物。训练阶段使用仓库的 US30K 清单，包含 22\,006 条训练记录和 6\,946 条验证记录；模型以 SAM ViT-B 权重初始化，在 256×256 输入下训练 50 个 epoch。训练日志记录的最佳验证 Dice 为 0.49695（第 39 个 epoch）。另根据项目保存的 CAMUS 200 样本测试逐样本记录，按代码中的患者视图聚合规则重算得到 Dice 为 94.94\%±2.68\%、IoU 为 90.48\%±4.62\%，Manhattan Hausdorff 距离为 10.06±4.79 像素。该测试采用由真实标注质心生成的单个正点提示，因而评估的是交互式提示分割，而非无提示自动分割。训练验证集与 CAMUS 测试子集的任务组成、提示和聚合方式不同，本文不据此作直接优劣比较。结果说明现有代码和产物支持一次完整训练及提示式推理复现；测试子集较小、权重选择与训练快照的对应关系尚缺独立日志，是结果解释的主要限制。
+\end{abstract}
+
+\begin{IEEEkeywords}
+医学超声图像分割，SAMUS，视觉基础模型，提示式分割，模型复现
+\end{IEEEkeywords}
+
+\section{引言}
+医学图像分割将器官、组织或病灶的空间范围转化为可量化的掩码，是影像定量分析和计算机辅助诊断流程中的基础环节。超声成像具有实时、无电离辐射和设备普及等优势，但图像质量会受到散斑、声影、组织回声相似和采集视角变化影响；病灶边缘在部分样本中不连续或与周围组织对比有限。因而，分割模型不仅需要区分目标与背景，还需在局部纹理不稳定时维持较好的结构定位。
+
+全卷积网络（FCN）将分类网络改造为像素级预测模型\cite{long2015fully}，U-Net 进一步通过编码器—解码器结构和跨层特征连接兼顾上下文与定位信息，成为医学分割的经典基线\cite{ronneberger2015unet}。卷积操作具有局部性，扩大感受野通常依赖更深层或多尺度结构。Transformer 以自注意力建模远距离关系；TransUNet 将其与高分辨率卷积特征结合，以利用全局上下文并恢复细节\cite{chen2021transunet}。
+
+Segment Anything Model（SAM）由图像编码器、提示编码器和掩码解码器构成，通过点、框或掩码提示实现可提示分割\cite{kirillov2023segment}。然而，自然图像中学习的表征并不保证直接适用于医学影像。MedSAM 等研究通过医学数据微调提升其迁移能力\cite{ma2024medsam}。SAMUS 面向超声图像调整 SAM 图像编码器，加入并行 CNN 分支、跨分支注意力及位置/特征适配器；其论文同时提出了自动提示扩展 AutoSAMUS\cite{lin2024samus}。
+
+本文不提出新的网络结构，而是围绕当前项目中实际运行的 SAMUS 代码和实验产物开展复现分析，工作包括：
+\begin{itemize}
+  \item 核对 US30K 训练/验证清单、SAM ViT-B 初始化、训练参数、损失实现和预处理路径；
+  \item 根据已有训练日志与权重记录报告训练过程，根据 CAMUS 测试 CSV 和真实可视化分析测试表现；
+  \item 说明实现与论文设置的差异，特别是当前测试通过真实标注质心生成点提示，且模型前向函数未使用数据管线生成的框提示。
+\end{itemize}
+
+\section{相关工作}
+\subsection{卷积网络医学图像分割}
+FCN 建立了端到端密集预测的基本范式\cite{long2015fully}。U-Net 采用对称的下采样与上采样路径，并融合浅层定位特征和深层语义特征\cite{ronneberger2015unet}。对超声分割而言，这类结构能够利用局部纹理，但模型性能仍受标注规模、成像域变化和目标边界质量影响。本文未在相同数据划分下实现 U-Net 或 FCN 对照实验，因此不报告其与 SAMUS 的数值比较。
+
+\subsection{Transformer 与医学分割}
+自注意力机制能够建立图像远距离位置之间的联系。TransUNet 将 CNN 特征图转换为 token 序列进行全局建模，再通过解码器和高分辨率卷积特征恢复空间细节\cite{chen2021transunet}。这一混合思路与超声场景中的全局形状约束和局部边缘信息需求相关。SAMUS 沿用 ViT 主干，并采用 CNN 分支补充局部信息，但本文仅复现该项目中默认的 SAMUS 路径。
+
+\subsection{视觉基础模型及其医学适配}
+SAM 通过大规模图像—掩码数据训练，并将分割任务转化为由空间提示驱动的掩码预测\cite{kirillov2023segment}。在医学图像中，成像模态和自然图像存在明显差异，通用模型的零样本能力不能视为临床影像上的稳定性能。MedSAM 使用大规模医学图像—掩码对微调 SAM，体现了领域适配的重要性\cite{ma2024medsam}。提示方式也是评价条件的一部分：若提示位置由标注掩码计算，结果应解释为给定提示条件下的分割效果，而不是完全自动的分割能力。
+
+\subsection{SAMUS}
+SAMUS 的原始工作针对超声图像提出并行 CNN 局部分支、跨分支注意力、位置适配和特征适配，并将输入尺寸从 SAM 的 1024×1024 缩小到 256×256；论文中的 AutoSAMUS 另以自动提示生成器替代人工提示编码\cite{lin2024samus}。当前项目默认模型名为 ``SAMUS''，实际使用 SAM 提示编码器和掩码解码器，并在验证/测试数据上由标注掩码生成点提示；本次实验没有运行 AutoSAMUS，也没有进行模块消融。
+
+\section{方法与代码实现}
+\subsection{整体数据流}
+当前构建器采用 ViT-B 配置。灰度图像被复制为三个通道后进入并行图像编码路径：ViT 路径使用重叠 patch 投影及位置/特征适配器，CNN 路径提取局部特征；在全局注意力块中，跨分支注意力将 CNN 特征注入 ViT 表征。编码器输出与点提示的嵌入共同输入 SAM 掩码解码器，产生低分辨率 logits，再上采样为 256×256 掩码。提示编码器和掩码解码器参数被冻结，图像编码器中适配器、CNN 分支及指定位置编码参数保持可训练。
+
+\begin{figure*}[t]
+\centering
+\resizebox{0.96\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=9mm and 12mm,
+  box/.style={draw,rounded corners,align=center,minimum height=10mm,
+              minimum width=31mm,font=\small},
+  input/.style={box,fill=gray!12},
+  enc/.style={box,fill=blue!8},
+  prompt/.style={box,fill=yellow!15},
+  out/.style={box,fill=green!10},
+  arrow/.style={-{Latex[length=2mm]},thick}
+]
+\node[input] (img) {灰度超声图像\\256$\times$256，复制为 RGB};
+\node[enc,right=of img,yshift=9mm] (vit) {ViT-B 路径\\16$\times$16 投影，步长 8\\位置/特征适配器};
+\node[enc,right=of img,yshift=-10mm] (cnn) {CNN 路径\\局部卷积特征};
+\node[enc,right=of vit,xshift=13mm,yshift=-9mm] (fusion) {全局块跨分支注意力\\融合图像嵌入};
+\node[prompt,below=of fusion] (point) {单点提示\\训练随机前景点\\验证/测试标注质心};
+\node[prompt,right=of point] (penc) {SAM 提示编码器\\冻结};
+\node[enc,right=of fusion,xshift=12mm] (dec) {SAM 掩码解码器\\冻结};
+\node[out,right=of dec] (logits) {低分辨率 logits\\128$\times$128};
+\node[out,right=of logits] (mask) {双线性上采样\\256$\times$256 掩码};
+\draw[arrow] (img.east) -- ++(4mm,0) |- (vit.west);
+\draw[arrow] (img.east) -- ++(4mm,0) |- (cnn.west);
+\draw[arrow] (vit.east) -- (fusion.west);
+\draw[arrow] (cnn.east) -- ++(5mm,0) |- (fusion.south);
+\draw[arrow] (fusion.east) -- (dec.west);
+\draw[arrow] (point.east) -- (penc.west);
+\draw[arrow] (penc.north) -- ++(0,5mm) -| (dec.south);
+\draw[arrow] (dec.east) -- (logits.west);
+\draw[arrow] (logits.east) -- (mask.west);
+\end{tikzpicture}}
+\caption{按当前项目 SAMUS 前向实现绘制的数据流。框提示虽由数据集类生成并传入调用，但当前 \texttt{Samus.forward} 仅使用点提示。}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{ViT 与 CNN 图像编码}
+构建代码将编码器输入设为 256，ViT-B 嵌入维度为 768、深度为 12、注意力头数为 12。patch 投影实现使用 16×16 卷积核和 8 像素步长，并将输入插值到 264×264 以形成 32×32 token 网格。预训练 SAM 的位置嵌入由可学习下采样模块适配到当前网格。输入适配器和全局块内的瓶颈 MLP 适配器以降维—GELU—升维形式调整特征；其作用是以较少参数适配特征分布。
+
+CNN 分支由卷积和下采样模块构成，提供较局部的空间特征。在全局注意力块中，令 ViT 特征为 $F_v$，CNN 特征为 $F_c$，跨分支注意力的简化表示如式~\eqref{eq:cba}：
+\begin{equation}
+\operatorname{CBA}(F_v,F_c)
+=\operatorname{Softmax}\left(
+\frac{(F_vW_q)(F_cW_k)^\top}{\sqrt{d}}+R
+\right)(F_cW_v),
+\label{eq:cba}
+\end{equation}
+其中 $W_q,W_k,W_v$ 为投影矩阵，$R$ 表示相对位置项。代码仅在指定全局注意力块执行该交互，并在编码器末端叠加 CNN 特征后经 neck 得到图像嵌入。该设计与 SAMUS 论文关于补充局部信息的动机一致，但本文没有消融证据用于单独量化该分支的贡献。
+
+\subsection{点提示与掩码解码}
+训练时数据集类在目标类别掩码中随机采样正点；验证/测试时由目标掩码的质心生成固定点。SAM 提示编码器将坐标和点标签编码为稀疏嵌入，并加入随机傅里叶位置编码。掩码解码器结合图像嵌入、图像位置编码和点嵌入生成掩码 logits。当前数据管线同时产生随机/固定 bbox，但 \texttt{Samus.forward(imgs, pt, bbox)} 没有读取 \texttt{bbox} 参数，因此实验不能描述为点框联合提示。
+
+验证/测试提示直接依赖 Ground Truth（GT）的位置。测试结果因此回答的是“给出一个由 GT 质心确定的正点后，模型能否分割目标”，而非真实部署中的无提示全自动定位。图~\ref{fig:architecture} 展示了实际代码的数据路径；图中的提示策略也用于解释后续结果。
+
+\subsection{训练目标}
+模型输出低分辨率 logits $z$，二值 GT 为 $y$。SAMUS 对应损失由加权二元交叉熵与 Dice 损失构成：
+\begin{equation}
+\mathcal{L}=0.2\,\mathcal{L}_{\mathrm{BCE}}(z,y;w_+=2)
++0.8\left(1-
+\frac{2\sum_i \sigma(z_i)y_i+\epsilon}
+{\sum_i \sigma(z_i)^2+\sum_i y_i^2+\epsilon}\right),
+\label{eq:loss}
+\end{equation}
+其中 $\sigma$ 为 sigmoid，正类权重 $w_+=2$，$\epsilon$ 为数值稳定项。式~\eqref{eq:loss}中的 Dice 项分母按当前实现使用平方和形式；损失计算作用于 128×128 低分辨率 logits 和对应低分辨率掩码。
+
+\section{实验设置}
+\subsection{计算环境}
+实验记录来自当前服务器。服务器可见的项目 conda 环境为 Ubuntu 22.04.5、Python 3.10.22、PyTorch 2.5.1、torchvision 0.20.1、CUDA 12.4；GPU 为 NVIDIA RTX A6000，共 4 张。训练脚本将 \texttt{CUDA\_VISIBLE\_DEVICES} 设为 3，因此脚本运行时选择其中一张卡。需注意，仓库 \texttt{requirements.txt} 仍固定声明 PyTorch 1.8.0+cu111、torchvision 0.9.0+cu111，而当前服务器可见环境为较新版本；论文记录运行环境，不将 requirements 中的版本误写成实际运行版本。
+
+\subsection{数据集与划分}
+默认 US30K 配置指向项目内的 \texttt{train.txt} 和 \texttt{val.txt}。逐行统计的非空记录数分别为 22\,006 和 6\,946。表~\ref{tab:splits}列出清单中的来源构成。CAMUS 200 样本测试使用独立的 \texttt{test-CAMUS-200.txt}，所有测试条目均选择类别 1；该子集不是完整 CAMUS 测试集。CAMUS 数据集由两腔/四腔超声序列和多结构标注构成\cite{leclerc2019camus}；BUSI 为公开乳腺超声数据集\cite{aldhabyani2020busi}。
+
+\begin{table*}[t]
+\caption{项目实际使用的数据清单构成}
+\label{tab:splits}
+\centering
+\footnotesize
+\begin{tabular}{llr|llr}
+\toprule
+\multicolumn{3}{c|}{训练清单（22\,006 条）} &
+\multicolumn{3}{c}{验证清单（6\,946 条）}\\
+\cmidrule(r){1-3}\cmidrule(l){4-6}
+数据条目 & 类别 ID & 数量 & 数据条目 & 类别 ID & 数量\\
+\midrule
+CAMUS & 1 & 15\,315 & CAMUS & 1/2/3，各 & 1\,949\\
+TG3K & 1 & 3\,226 & TN3K & 1 & 576\\
+TN3K & 1 & 2\,303 & TG3K & 1 & 359\\
+BUSI & 1 & 454 & BUSI & 1 & 64\\
+FALLMUD Ryan 肌束 & 1 & 354 & FALLMUD Ryan 肌束 & 1 & 50\\
+FALLMUD Ryan 腱膜 & 1 & 354 & FALLMUD Ryan 腱膜 & 1 & 50\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{预处理和超参数}
+数据读取采用灰度模式。图像以双线性插值缩放至 256×256，标签以最近邻插值缩放至 256×256 和 128×128；图像转为 $[0,1]$ 张量，随后在编码器中复制为三通道。训练增强中旋转、缩放、对比度变化和 gamma 变换各以 0.5 概率启用；水平翻转、高斯噪声和额外 color jitter 关闭。验证和测试不启用随机增强。
+
+\begin{table}[t]
+\caption{训练配置（按当前脚本默认参数及日志核验）}
+\label{tab:config}
+\centering
+\footnotesize
+\begin{tabular}{ll}
+\toprule
+设置 & 值\\
+\midrule
+模型/任务 & SAMUS / US30K\\
+初始化 & 本地 SAM ViT-B 权重\\
+输入/监督尺寸 & 256×256 / 128×128\\
+Epoch / Batch size & 50 / 24\\
+优化器 & Adam，$\beta_1=0.9,\beta_2=0.999$\\
+初始学习率 & $1\times10^{-4}$\\
+Warmup / 随机种子 & 关闭 / 1234\\
+损失 & 0.2 BCE + 0.8 Dice，$w_+=2$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+训练配置关闭额外的微调权重恢复（\texttt{pre\_trained=False}），模型由 \texttt{sam\_ckpt} 指定的 SAM ViT-B 检查点初始化。脚本每个 epoch 结束后按配置执行验证，并保存周期性权重以及验证 Dice 新高时的权重。关键超参数见表~\ref{tab:config}。
+
+\subsection{评价指标}
+对二值预测与 GT，Dice 和 IoU 按式~\eqref{eq:overlap}计算：
+\begin{equation}
+\mathrm{Dice}=\frac{2TP+\epsilon}{2TP+FP+FN+\epsilon},\qquad
+\mathrm{IoU}=\frac{TP+\epsilon}{TP+FP+FN+\epsilon}.
+\label{eq:overlap}
+\end{equation}
+Accuracy、Sensitivity 和 Specificity 按混淆矩阵计算。Hausdorff 距离衡量两边界间最远的最近邻距离；当前实现调用 Manhattan 距离并以像素计量。该代码没有计算 HD95，故本文报告 HD 而不是 HD95。CAMUS 测试按患者视图合并切片的 $TP/FP/TN/FN$ 后计算重叠指标，并对有观测的患者视图求均值和标准差；HD 则先在视图内对切片距离取均值，再跨视图统计。医学分割指标的选择和性质可参考 Taha 与 Hanbury 的分析\cite{taha2015metrics}。
+
+\section{结果与讨论}
+\subsection{训练过程}
+训练日志记录 50 个有效 epoch。平均训练损失从第 0 轮的 0.1496 下降至第 49 轮的 0.0517；最佳验证 Dice 为 0.49695，出现在第 39 轮。该值对应保存的 epoch-39 检查点命名记录。图~\ref{fig:curve}中验证 Dice 在各轮间存在波动，说明训练损失下降并未带来单调的验证提升。日志数组尾部额外留有一个占位 0，统计时不将其视为第 50 轮训练结果。
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/loss_curve_US30K.png}
+\caption{项目保存的 US30K 训练损失和验证 Dice 曲线。图中最佳点对应第 39 轮，数值约为 0.497。}
+\label{fig:curve}
+\end{figure}
+
+\subsection{CAMUS 子集定量结果}
+项目中保存了 200 条 CAMUS 测试样本的逐样本记录。依照测试评价代码的患者视图聚合规则，重算得到表~\ref{tab:camus}所示结果：200 张图像对应 175 个患者视图、154 个患者编号，类别均为类别 1。表中均值和标准差均以患者视图为统计单位，而不是将 200 张图像视为 200 个独立患者。
+
+\begin{table}[t]
+\caption{CAMUS 200 样本类别 1 测试结果}
+\label{tab:camus}
+\centering
+\footnotesize
+\begin{tabular}{lcc}
+\toprule
+指标 & 患者视图均值 $\pm$ 标准差 & 方向\\
+\midrule
+Dice (\%) & 94.94 $\pm$ 2.68 & 越高越好\\
+IoU (\%) & 90.48 $\pm$ 4.62 & 越高越好\\
+HD (像素) & 10.06 $\pm$ 4.79 & 越低越好\\
+Accuracy (\%) & 99.09 $\pm$ 0.47 & 越高越好\\
+Sensitivity (\%) & 95.90 $\pm$ 3.56 & 越高越好\\
+Specificity (\%) & 99.44 $\pm$ 0.38 & 越高越好\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+结果 CSV 的逐样本 Dice 范围约为 80.73\% 至 98.32\%。图~\ref{fig:qualitative}给出其中低分样本和高分样本。低分样本 0229\_2CH\_014 的预测轮廓在局部超出 GT，表现为过分割；高分样本 0471\_2CH\_008 的红色预测边界与蓝色 GT 边界大部分重合，但仍存在细小轮廓差异。图中黄色十字为提示点。样例来自项目运行产物，而非论文原图或人工绘制的预测。
+
+\begin{figure*}[t]
+\centering
+\begin{minipage}{0.49\textwidth}
+\centering
+\includegraphics[width=\linewidth]{figures/camus_case_worst.png}
+\end{minipage}\hfill
+\begin{minipage}{0.49\textwidth}
+\centering
+\includegraphics[width=\linewidth]{figures/camus_case_high.png}
+\end{minipage}
+\caption{CAMUS 测试集真实可视化：左为逐样本 Dice 较低的 0229\_2CH\_014（80.73\%），右为逐样本 Dice 较高的 0471\_2CH\_008（98.32\%）。每幅图左侧为原图，右侧叠加 GT（蓝）与预测（红）；黄色十字为 GT 质心提示。}
+\label{fig:qualitative}
+\end{figure*}
+
+\subsection{解释边界与实现差异}
+训练和测试数值不应直接横向比较。US30K 验证 Dice 来自混合任务清单上的切片级评价；CAMUS 测试值则来自单一数据子集、单一类别和患者视图聚合，且测试点坐标由 GT 计算。测试输入还被统一缩放至 256×256，HD 以该网格像素为单位，没有按设备空间分辨率换算。此外，本项目没有保留在同一划分、同一提示策略下的 SAM、U-Net 或其他基线结果，也没有消融实验。因此，本文不宣称模型优于原论文、无提示 SAM 或专用分割网络，也不将性能差异归因于某个适配模块。
+
+需要强调，CAMUS 测试 CSV 的患者视图指标是根据保存的逐样本 $TP/FP/TN/FN$ 与 HD 记录，依当前评价函数规则重新聚合得到；不是日志中保留的终端汇总表。项目配置和本次确认均指向 \texttt{checkpoints/US30K/SAMUS.pth}，但训练日志另有第 39 轮命名检查点。缺少测试运行时的完整命令行和权重哈希，因此不能独立证明该通用文件与第 39 轮快照完全相同。
+
+\section{结论}
+本文依据实际代码、训练日志、模型权重和 CAMUS 测试产物复现并分析了 SAMUS 医学超声分割流程。项目记录表明 US30K 训练完成 50 个 epoch，最佳验证 Dice 为 0.49695；CAMUS 200 样本子集在 GT 质心单点提示下的患者视图 Dice 为 94.94\%±2.68\%，IoU 为 90.48\%±4.62\%，Manhattan HD 为 10.06±4.79 像素。该结果是交互式点提示测试，不能解释为无提示自动分割。
+
+本复现的主要局限包括 CAMUS 测试仅覆盖 200 条类别 1 样本、GT 派生提示带来的交互条件、缺少受控基线与消融、以及无法将测试权重与某个训练快照通过哈希对应。后续工作应保存完整运行命令和权重校验值，扩大并固定独立测试集，统一提示生成及指标聚合规则，开展多随机种子复测，并在相同数据划分上加入 U-Net、原始 SAM 等基线。若目标是无人工提示应用，还需评估 AutoSAMUS 或其他自动定位流程，而不能将当前质心提示结果外推为自动分割性能。
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

@@ -82,10 +82,11 @@ def get_matrix(pred, gt, smooth=1e-5):
     N = gt.shape[0]
     pred[pred >= 1] = 1
     gt[gt >= 1] = 1
+  #  print(pred.shape)
     pred_flat = pred.reshape(N, -1)
     gt_flat = gt.reshape(N, -1)
     TP = (pred_flat * gt_flat).sum(1)
-    FN = gt_flat.sum(1) - TP
+    FN = gt_flat.sum(1) - TP#真实标签的总前景数-预测正确的=漏报的前景数
     pred_flat_no = (pred_flat + 1) % 2
     gt_flat_no = (gt_flat + 1) % 2
     TN = (pred_flat_no * gt_flat_no).sum(1)

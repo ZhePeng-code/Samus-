@@ -84,7 +84,7 @@ def eval_mask_slice(valloader, model, criterion, opt, args):
     mean_dice = np.mean(dices[1:])
     mean_hdis = np.mean(hds[1:])
     mean_iou, mean_acc, mean_se, mean_sp = np.mean(ious[1:]), np.mean(accs[1:]), np.mean(ses[1:]), np.mean(sps[1:])
-    print("test speed", eval_number/sum_time)
+    print(f"test speed: {eval_number / sum_time:.2f} slices/s")
     if opt.mode == "train":
         return dices, mean_dice, mean_hdis, val_losses
     else:
@@ -101,9 +101,9 @@ def eval_mask_slice2(valloader, model, criterion, opt, args):
     eval_number = 0
     sum_time = 0
     for batch_idx, (datapack) in enumerate(valloader):
-        imgs = Variable(datapack['image'].to(dtype = torch.float32, device=opt.device))
-        masks = Variable(datapack['low_mask'].to(dtype = torch.float32, device=opt.device))
-        label = Variable(datapack['label'].to(dtype = torch.float32, device=opt.device))
+        imgs = datapack['image'].to(dtype = torch.float32, device=opt.device)
+        masks = datapack['low_mask'].to(dtype = torch.float32, device=opt.device)
+        label = datapack['label'].to(dtype = torch.float32, device=opt.device)
         class_id = datapack['class_id']
         image_filename = datapack['image_name']
 
@@ -112,6 +112,7 @@ def eval_mask_slice2(valloader, model, criterion, opt, args):
         with torch.no_grad():
             start_time = time.time()
             pred = model(imgs, pt)
+            #print(model)
             sum_time =  sum_time + (time.time()-start_time)
 
         val_loss = criterion(pred, masks)
@@ -121,7 +122,7 @@ def eval_mask_slice2(valloader, model, criterion, opt, args):
             gt = masks.detach().cpu().numpy()
         else:
             gt = label.detach().cpu().numpy()
-        gt = gt[:, 0, :, :]
+        gt = gt[:, 0, :, :]#通道数消失
         predict = torch.sigmoid(pred['masks'])
         predict = predict.detach().cpu().numpy()  # (b, c, h, w)
         seg = predict[:, 0, :, :] > 0.5  # (b, h, w)
@@ -156,7 +157,7 @@ def eval_mask_slice2(valloader, model, criterion, opt, args):
 
     mean_dice = np.mean(dice_mean[1:])
     mean_hdis = np.mean(hd_mean[1:])
-    print("test speed", eval_number/sum_time)
+    print(f"test speed: {eval_number / sum_time:.2f} slices/s")
     if opt.mode == "train":
         return dices, mean_dice, mean_hdis, val_losses
     else:
@@ -188,14 +189,20 @@ def eval_camus_patient(valloader, model, criterion, opt, args):
     tps, fps = np.zeros((patientnumber, opt.classes)), np.zeros((patientnumber, opt.classes))
     tns, fns = np.zeros((patientnumber, opt.classes)), np.zeros((patientnumber, opt.classes))
     hds = np.zeros((patientnumber, opt.classes))
+    sample_counts = np.zeros((patientnumber, opt.classes), dtype=np.int64)
+    badcase_records = []
+    collect_badcases = opt.mode != "train"
     for batch_idx, (datapack) in enumerate(valloader):
         imgs = Variable(datapack['image'].to(dtype = torch.float32, device=opt.device))
         masks = Variable(datapack['low_mask'].to(dtype = torch.float32, device=opt.device))
         label = Variable(datapack['label'].to(dtype = torch.float32, device=opt.device))
         image_filename = datapack['image_name']
-        class_id = datapack['class_id']
-
+        class_id = datapack['class_id']#这里是一个batch的classid
+        #print(datapack.keys())
+       # print(datapack['image_name'])
         pt = get_click_prompt(datapack, opt)
+        #print(type(pt))
+        #print(pt[0].shape)
         bbox = torch.as_tensor(datapack['bbox'], dtype=torch.float32, device=opt.device)
 
         with torch.no_grad():
@@ -213,13 +220,17 @@ def eval_camus_patient(valloader, model, criterion, opt, args):
         # predict = torch.sigmoid(pred['masks'])
         # predict = predict.detach().cpu().numpy()  # (b, c, h, w)
         # seg = predict[:, 0, :, :] > 0.5  # (b, h, w)
-
-        predict = F.softmax(pred['masks'], dim=1)
-        pred = predict.detach().cpu().numpy()  # (b, c, h, w)
-        seg = np.argmax(pred, axis=1)
+        # print(pred.keys())
+        # print(pred['masks'].shape)
+#如果是多分类的话通道数上的概率对应的是每个分类的置信度
+        predict = torch.sigmoid(pred['masks'])
+        # print(pred['masks'])
+        # print(predict[:, 0].shape)#去掉了通道维度，选择了第一个通道
+        #pred = predict.detach().cpu().numpy()  # (b, c, h, w)
+        seg = predict[:, 0].detach().cpu().numpy() > 0.5#返回的是索引
 
         b, h, w = seg.shape
-        for j in range(0, b):
+        for j in range(0, b):#这里已经把batch维度拆开了
             patient_number = int(image_filename[j][:4]) # xxxx_2CH_xxx
             antrum = int(image_filename[j][5])
             if antrum == 2:
@@ -229,52 +240,93 @@ def eval_camus_patient(valloader, model, criterion, opt, args):
             else:
                 patientid = 4000 + patient_number
             flag[patientid] = flag[patientid] + 1
+            sample_counts[patientid, int(class_id[j])] += 1
             pred_i = np.zeros((1, h, w))
             pred_i[seg[j:j+1, :, :] == 1] = 255
             gt_i = np.zeros((1, h, w))
             gt_i[gt[j:j+1, :, :] == 1] = 255
             tp, fp, tn, fn = metrics.get_matrix(pred_i, gt_i)
             hd = hausdorff_distance(pred_i[0, :, :], gt_i[0, :, :], distance="manhattan")
+            tp0, fp0, tn0, fn0 = (float(np.asarray(x).item()) for x in (tp, fp, tn, fn))
+            smooth = 1e-5
+            if collect_badcases:
+                badcase_records.append({
+                    "image": image_filename[j],
+                    "patient_view_id": patientid,
+                    "class_id": int(class_id[j]),
+                    "dice_percent": 100 * (2 * tp0 + smooth) / (2 * tp0 + fp0 + fn0 + smooth),
+                    "iou_percent": 100 * (tp0 + smooth) / (tp0 + fp0 + fn0 + smooth),
+                    "hd_px": float(hd),
+                    "tp": tp0, "fp": fp0, "tn": tn0, "fn": fn0,
+                    "gt_pixels": tp0 + fn0,
+                    "pred_pixels": tp0 + fp0,
+                })
             hds[patientid, class_id[j]] += hd
+
             tps[patientid, class_id[j]] += tp
             fps[patientid, class_id[j]] += fp
             tns[patientid, class_id[j]] += tn
             fns[patientid, class_id[j]] += fn
+            #print(opt.visual)
             if opt.visual:
-                visual_segmentation(seg[j:j+1, :, :], image_filename[j], opt)
+                    # pt 是元组 (coords_torch, labels_torch)，pt[0] 是坐标
+                cur_pt = pt[0][j]  # 取当前样本，形状 (1, 2)
+                if torch.is_tensor(cur_pt):
+                    cur_pt = cur_pt.detach().cpu().numpy()
+                # reshape 成 (1, 2) 取第一个点
+                p = cur_pt.reshape(-1, 2)[0]
+                # Dataset prompts already use (x, y), matching the model input.
+                cur_pts_list = [(float(p[0]), float(p[1]))]
+                visual_segmentation(
+                    seg[j:j+1, :, :], image_filename[j], opt,
+                    class_id[j], gt=gt[j:j+1, :, :], prompt_points=cur_pts_list)
+    if badcase_records:
+        badcase_dir = os.path.join(opt.result_path, opt.modelname)
+        os.makedirs(badcase_dir, exist_ok=True)
+        badcase_table = pd.DataFrame(badcase_records).sort_values(
+            ["dice_percent", "hd_px"], ascending=[True, False]
+        )
+        badcase_table.insert(0, "badcase_rank", np.arange(1, len(badcase_table) + 1))
+        badcase_table.to_csv(os.path.join(badcase_dir, "badcases.csv"), index=False)
     tps = tps[flag > 0, :]
     fps = fps[flag > 0, :]
     tns = tns[flag > 0, :]
     fns = fns[flag > 0, :]
-    hds = hds[flag > 0, :] / (flag[flag>0][:, None]/(opt.classes-1))
-    patient_dices = (2 * tps + 1e-5) / (2 * tps + fps + fns + 1e-5)  # p c
-    dices = np.mean(patient_dices, axis=0)  # c
-    hdis = np.mean(hds, axis=0)
-    val_losses = val_losses / (batch_idx + 1)
-    mean_dice = np.mean(dices[1:], axis=0)
-    mean_hdis = np.mean(hdis[1:], axis=0)
-    #return dices, mean_dice, val_losses
-    if opt.mode=="train":
-        return dices, mean_dice, mean_hdis, val_losses
-    else:
-        dice_mean = np.mean(patient_dices, axis=0)
-        dices_std = np.std(patient_dices, axis=0)
-        hd_mean = np.mean(hds, axis=0)
-        hd_std = np.std(hds, axis=0)
-        smooth = 0.00001
-        iou = (tps + smooth) / (fps + tps + fns + smooth) # p c
-        iou_mean = np.mean(iou, axis=0) 
-        iou_std = np.std(iou, axis=0)
-        acc = (tps + tns + smooth)/(tps + fps + fns + tns + smooth)
-        acc_mean = np.mean(acc, axis=0)
-        acc_std = np.std(acc, axis=0)
-        se = (tps + smooth) / (tps + fns + smooth)
-        se_mean = np.mean(se, axis=0)
-        se_std = np.std(se, axis=0)
-        sp = (tns + smooth) / (fps + tns + smooth)
-        sp_mean = np.mean(sp, axis=0)
-        sp_std = np.std(sp, axis=0)
-        return dice_mean, hd_mean, iou_mean, acc_mean, se_mean, sp_mean, dices_std, hd_std, iou_std, acc_std, se_std, sp_std
+    sample_counts = sample_counts[flag > 0, :]
+    observed = sample_counts > 0
+    hds = np.divide(
+        hds[flag > 0, :], sample_counts,
+        out=np.full(sample_counts.shape, np.nan), where=observed,
+    )
+
+    def summarize(values):
+        means = np.full(opt.classes, np.nan)
+        stds = np.full(opt.classes, np.nan)
+        for c in range(1, opt.classes):
+            if observed[:, c].any():
+                scores = values[observed[:, c], c]
+                means[c], stds[c] = np.mean(scores), np.std(scores)
+        return means, stds
+
+    smooth = 1e-5
+    patient_dices = (2 * tps + smooth) / (2 * tps + fps + fns + smooth)
+    dice_mean, dices_std = summarize(patient_dices)
+    hd_mean, hd_std = summarize(hds)
+    val_losses /= max(len(valloader), 1)
+
+    if opt.mode == "train":
+        valid_classes = observed.any(axis=0)
+        valid_classes[0] = False
+        mean_dice = np.mean(dice_mean[valid_classes]) if valid_classes.any() else np.nan
+        mean_hdis = np.mean(hd_mean[valid_classes]) if valid_classes.any() else np.nan
+        return dice_mean, mean_dice, mean_hdis, val_losses
+
+    iou_mean, iou_std = summarize(100 * (tps + smooth) / (fps + tps + fns + smooth))
+    acc_mean, acc_std = summarize(100 * (tps + tns + smooth) / (tps + fps + fns + tns + smooth))
+    se_mean, se_std = summarize(100 * (tps + smooth) / (tps + fns + smooth))
+    sp_mean, sp_std = summarize(100 * (tns + smooth) / (fps + tns + smooth))
+    return (dice_mean * 100, hd_mean, iou_mean, acc_mean, se_mean, sp_mean,
+            dices_std * 100, hd_std, iou_std, acc_std, se_std, sp_std)
 
 
 def eval_patient(valloader, model, criterion, opt, args):
@@ -333,7 +385,8 @@ def eval_patient(valloader, model, criterion, opt, args):
             tns[patientid, class_id[j]] += tn
             fns[patientid, class_id[j]] += fn
             if opt.visual:
-                visual_segmentation(seg[j:j+1, :, :], image_filename[j], opt)
+                print(pt.shape)
+                visual_segmentation(seg[j:j+1, :, :], image_filename[j], opt, class_id[j])
     tps = tps[flag > 0, :]
     fps = fps[flag > 0, :]
     tns = tns[flag > 0, :]
@@ -431,7 +484,7 @@ def eval_slice(valloader, model, criterion, opt, args):
 
     mean_dice = np.mean(dice_mean[1:])
     mean_hdis = np.mean(hd_mean[1:])
-    print("test speed", eval_number/sum_time)
+    print(f"test speed: {eval_number / sum_time:.2f} slices/s")
     if opt.mode == "train":
         return dices, mean_dice, mean_hdis, val_losses
     else:
@@ -517,7 +570,7 @@ def eval_camus_samed(valloader, model, criterion, opt, args):
             tns[patientid, class_id[j]] += tn
             fns[patientid, class_id[j]] += fn
             if opt.visual:
-                visual_segmentation(seg[j:j+1, :, :], image_filename[j], opt)
+                visual_segmentation(seg[j:j+1, :, :], image_filename[j], opt, class_id[j])
         eval_number = eval_number + b
     tps = tps[flag > 0, :]
     fps = fps[flag > 0, :]
@@ -531,7 +584,7 @@ def eval_camus_samed(valloader, model, criterion, opt, args):
     mean_dice = np.mean(dices[1:], axis=0)
     mean_hdis = np.mean(hdis[1:], axis=0)
     #return dices, mean_dice, val_losses
-    print("test speed", eval_number/sum_time)
+    print(f"test speed: {eval_number / sum_time:.2f} slices/s")
     if opt.mode=="train":
         return dices, mean_dice, mean_hdis, val_losses
     else:

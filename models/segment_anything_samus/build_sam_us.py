@@ -106,6 +106,7 @@ def _build_samus(
     if checkpoint is not None:
         with open(checkpoint, "rb") as f:
             state_dict = torch.load(f)
+#            print("权重总共有 {} 个键".format(len(state_dict)))
         try:
             samus.load_state_dict(state_dict)
         except:
